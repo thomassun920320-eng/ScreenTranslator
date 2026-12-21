@@ -187,6 +187,7 @@ struct TranslationOutcome {
     let texts: [String]
     let engineName: String
     var isFallback = false // AI 引擎沒用上，改由 Google 免費翻譯
+    var error: String? = nil // 所有引擎都失敗時的原因；此時 texts 為原文
 }
 
 class TranslationService {
@@ -201,11 +202,27 @@ class TranslationService {
         let settings = SettingsManager.shared
         let engine = TranslationEngine(rawValue: settings.selectedEngine) ?? .smartFallback
         func google(_ reason: String? = nil) async -> TranslationOutcome {
-            let result = await translateWithGoogleFree(texts: texts, targetLang: settings.targetLangCode)
-            return TranslationOutcome(texts: result, engineName: reason.map { "Google 免費翻譯 (\($0))" } ?? "Google 免費翻譯", isFallback: reason != nil)
+            do {
+                let result = try await translateWithGoogleFree(texts: texts, targetLang: settings.targetLangCode)
+                return TranslationOutcome(texts: result, engineName: reason.map { "Google 免費翻譯 (\($0))" } ?? "Google 免費翻譯", isFallback: reason != nil)
+            } catch {
+                appLog("Google 免費翻譯失敗：\(error.localizedDescription)")
+                return TranslationOutcome(texts: texts, engineName: "Google 免費翻譯", isFallback: true, error: error.localizedDescription)
+            }
         }
 
-        if engine == .googleFree { return await google() }
+        if engine == .googleFree {
+            let outcome = await google()
+            // Google 暫時被限流時，若已填 AI 金鑰就改用 AI 引擎
+            guard outcome.error != nil else { return outcome }
+            let ai = TranslationEngine(rawValue: settings.primaryAIEngine) ?? .gemini
+            let key = ai == .gemini ? settings.geminiApiKey : ai == .openai ? settings.openAIApiKey : ""
+            guard !key.trimmingCharacters(in: .whitespaces).isEmpty,
+                  let result = try? await (ai == .openai ? translateWithOpenAI(texts: texts, targetLang: settings.targetLanguage)
+                                                         : translateWithGemini(texts: texts, targetLang: settings.targetLanguage))
+            else { return outcome }
+            return TranslationOutcome(texts: result, engineName: "\(ai.shortName) (Google 暫時無法使用)", isFallback: true)
+        }
         let isSmart = engine == .smartFallback
         let aiEngine = isSmart ? (TranslationEngine(rawValue: settings.primaryAIEngine) ?? .gemini) : engine
         if isSmart {
@@ -237,49 +254,59 @@ class TranslationService {
         CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
     }()
 
-    private func translateWithGoogleFree(texts: [String], targetLang: String) async -> [String] {
-        // 依網址長度分批，避免一次塞太多文字導致請求失敗
+    private func translateWithGoogleFree(texts: [String], targetLang: String) async throws -> [String] {
+        // 分批送出，避免單次請求過大
         var chunks: [[String]] = [[]]; var length = 0
         for text in texts {
-            let encodedLength = (text.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed) ?? text).count + 30
-            if length + encodedLength > 5000 && !chunks[chunks.count - 1].isEmpty { chunks.append([]); length = 0 }
-            chunks[chunks.count - 1].append(text); length += encodedLength
+            if (length + text.count > 4000 || chunks[chunks.count - 1].count >= 100) && !chunks[chunks.count - 1].isEmpty { chunks.append([]); length = 0 }
+            chunks[chunks.count - 1].append(text); length += text.count
         }
         var output: [String] = []
         for chunk in chunks {
-            // 每句一行送出；Google 會保留換行，回傳後依行拆回
+            // 主要：可一次 POST 多句、逐句回傳的端點；失敗再用 gtx 端點（以換行合併）
+            do { output += try await googleBatchRequest(chunk, targetLang: targetLang); continue }
+            catch { appLog("Google 批次端點失敗：\(error.localizedDescription)，改用備援端點") }
             let lines = chunk.map { $0.replacingOccurrences(of: "\n", with: " ") }
-            if let joined = await googleRequest(lines.joined(separator: "\n"), targetLang: targetLang) {
-                let parts = joined.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
-                if parts.count == chunk.count { output += parts; continue }
-                appLog("Google 分行數不符（\(parts.count)/\(chunk.count)），改為逐句翻譯")
-            }
-            // 分隔符號被翻譯引擎吃掉時，改成逐句平行翻譯
-            output += await withTaskGroup(of: (Int, String).self) { group in
-                for (i, text) in chunk.enumerated() {
-                    group.addTask { (i, await self.googleRequest(text, targetLang: targetLang) ?? text) }
-                }
-                var results = chunk
-                for await (i, text) in group { results[i] = text }
-                return results
-            }
+            let parts = try await googleLineRequest(lines.joined(separator: "\n"), targetLang: targetLang)
+                .components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count == chunk.count else { throw TranslationError("Google 回傳行數不符（\(parts.count)/\(chunk.count)）") }
+            output += parts
         }
         return output
     }
 
-    private func googleRequest(_ text: String, targetLang: String) async -> String? {
+    private func googleBatchRequest(_ texts: [String], targetLang: String) async throws -> [String] {
+        guard let url = URL(string: "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=\(targetLang)") else { throw TranslationError("網址無效") }
+        var request = URLRequest(url: url); request.httpMethod = "POST"; request.timeoutInterval = 15
+        request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.httpBody = texts.map { "q=" + ($0.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed) ?? "") }
+            .joined(separator: "&").data(using: .utf8)
+        let data = try await googleData(request)
+        // 回傳格式：[["譯文","en"], ...]，或固定來源語言時為 ["譯文", ...]
+        guard let items = try? JSONSerialization.jsonObject(with: data) as? [Any] else { throw TranslationError("Google 回傳格式無法解析") }
+        let result = items.compactMap { (($0 as? [Any])?.first as? String) ?? ($0 as? String) }
+        guard result.count == texts.count else { throw TranslationError("Google 回傳句數不符（\(result.count)/\(texts.count)）") }
+        return result
+    }
+
+    private func googleLineRequest(_ text: String, targetLang: String) async throws -> String {
         guard let encoded = text.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed),
-              let url = URL(string: "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=\(targetLang)&dt=t&q=\(encoded)") else { return nil }
+              let url = URL(string: "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=\(targetLang)&dt=t&q=\(encoded)") else { throw TranslationError("網址無效") }
         var request = URLRequest(url: url); request.timeoutInterval = 10
-        let started = Date()
-        guard let (data, response) = try? await URLSession.shared.data(for: request) else {
-            appLog("Google 請求失敗（\(elapsed(started)) 秒）"); return nil
-        }
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200 else { appLog("Google 回應 HTTP \(status)"); return nil }
+        let data = try await googleData(request)
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [Any],
-              let sentences = json.first as? [[Any]] else { return nil }
+              let sentences = json.first as? [[Any]] else { throw TranslationError("Google 回傳格式無法解析") }
         return sentences.compactMap { $0.first as? String }.joined()
+    }
+
+    private func googleData(_ request: URLRequest) async throws -> Data {
+        let (data, response): (Data, URLResponse)
+        do { (data, response) = try await URLSession.shared.data(for: request) }
+        catch { throw TranslationError("無法連線到 Google 翻譯，請檢查網路") }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 429 { throw TranslationError("Google 免費翻譯暫時限制使用（請求太頻繁），請稍後再試", status: 429) }
+        guard status == 200 else { throw TranslationError("Google 翻譯回應 HTTP \(status)", status: status) }
+        return data
     }
 
     private func translationPrompt(_ texts: [String], targetLang: String) throws -> String {
@@ -898,7 +925,7 @@ struct PreferencesView: View {
                 Task {
                     let res = await TranslationService.shared.translateBatch(texts: ["Hello World"])
                     await MainActor.run {
-                        settings.testStatus = "\(res.isFallback ? "⚠️" : "✅") 譯文：「\(res.texts.first ?? "")」\n使用：\(res.engineName)"
+                        settings.testStatus = res.error.map { "❌ \($0)" } ?? "\(res.isFallback ? "⚠️" : "✅") 譯文：「\(res.texts.first ?? "")」\n使用：\(res.engineName)"
                         settings.isTesting = false
                     }
                 }
@@ -1346,7 +1373,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 appLog("翻譯完成：\(outcome.engineName)，耗時 \(elapsed(translateStart)) 秒")
                 for (index, text) in outcome.texts.enumerated() where index < boxes.count { boxes[index].translatedText = text }
                 let status: OverlayStatus
-                if !boxes.contains(where: \.isTranslated) { status = .warning("譯文與原文相同，沒有需要顯示的翻譯") }
+                if let error = outcome.error { status = .warning(error) }
+                else if !boxes.contains(where: \.isTranslated) { status = .warning("譯文與原文相同，沒有需要顯示的翻譯") }
                 else if outcome.isFallback { status = .warning("已翻譯 · \(outcome.engineName)") }
                 else { status = .done("已翻譯 · \(outcome.engineName)") }
                 await present(generation, frame: frame, boxes: boxes, status: status)
