@@ -459,21 +459,45 @@ final class OCREngine: @unchecked Sendable { // 狀態皆由 lock 保護
     static let shared = OCREngine()
     private let queue = DispatchQueue(label: "com.sunchangxin.screentranslator.ocr", qos: .userInitiated)
     private let lock = NSLock()
-    private var busy = false
-    private(set) var isWarm = false
+    private var busy = false      // 使用者的辨識請求進行中
+    private var warming = false   // 背景暖機進行中
+    private var isWarm = false
+    private var lastUsed = Date()
+    private var keepWarmTimer: Timer?
+    private var activity: NSObjectProtocol? // 避免 App Nap 延後暖機計時器（不影響電腦睡眠）
 
-    func warmUp() {
+    /// 模型已準備好、且沒有背景暖機占用佇列
+    var isReady: Bool { lock.withLock { isWarm && !warming } }
+
+    func warmUp(_ reason: String = "啟動") {
         guard let image = Self.sampleImage() else { return }
+        guard lock.withLock({ () -> Bool in if warming || busy { return false }; warming = true; return true }) else { return }
         let start = Date()
-        lock.lock(); busy = true; lock.unlock()
         queue.async {
             _ = Self.recognize(image, minConfidence: 0)
-            self.lock.lock(); self.busy = false; self.isWarm = true; self.lock.unlock()
-            appLog("OCR 暖機完成，耗時 \(elapsed(start)) 秒")
+            self.lock.withLock { self.warming = false; self.isWarm = true; self.lastUsed = Date() }
+            appLog("OCR 暖機完成（\(reason)），耗時 \(elapsed(start)) 秒")
+        }
+    }
+
+    // 睡眠喚醒或閒置過久後，系統會釋放辨識模型，下一次辨識要重新準備約 30 秒。
+    // 因此在喚醒時與閒置期間定時於背景暖機，讓使用者按下快捷鍵時模型已經就緒。
+    func startKeepingWarm() {
+        activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "保持文字辨識模型就緒")
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.warmUp("喚醒") }
+            }
+        }
+        keepWarmTimer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in
+            guard let self, self.lock.withLock({ Date().timeIntervalSince(self.lastUsed) > 540 }) else { return }
+            self.warmUp("閒置")
         }
     }
 
     func recognize(_ image: CGImage, minConfidence: Float, timeout: TimeInterval) async -> Result<[OCRTextBox], OCRError> {
+        // 背景暖機進行中時不拒絕，排在同一條佇列後面等它完成
         let acquired = lock.withLock { () -> Bool in if busy { return false }; busy = true; return true }
         guard acquired else { return .failure(.busy) }
         return await withCheckedContinuation { continuation in
@@ -484,7 +508,7 @@ final class OCREngine: @unchecked Sendable { // 狀態皆由 lock 保護
             }
             queue.async {
                 let boxes = Self.recognize(image, minConfidence: minConfidence)
-                self.lock.lock(); self.busy = false; self.isWarm = true; self.lock.unlock()
+                self.lock.withLock { self.busy = false; self.isWarm = true; self.lastUsed = Date() }
                 finish(.success(boxes))
             }
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { finish(.failure(.timeout)) }
@@ -1129,6 +1153,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         setupMenuBar()
         setupGlobalHotkeyMonitors()
         OCREngine.shared.warmUp()
+        OCREngine.shared.startKeepingWarm()
         LaunchAtLogin.shared.enableByDefaultOnce()
         let permissions = PermissionManager.shared
         permissions.onAccessibilityGranted = { [weak self] in self?.installEventTap() }
@@ -1353,16 +1378,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 if #available(macOS 15.0, *) { config.captureDynamicRange = .SDR }
                 let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
 
-                let isWarm = OCREngine.shared.isWarm
-                await present(generation, frame: frame, status: .loading(isWarm ? "正在辨識與翻譯…" : "首次使用，正在準備文字辨識模型（約 30 秒）…"))
+                let isReady = OCREngine.shared.isReady
+                await present(generation, frame: frame, status: .loading(isReady ? "正在辨識與翻譯…" : "正在準備文字辨識模型，請稍候…"))
                 appLog("開始辨識 \(cgImage.width)x\(cgImage.height)")
                 let ocrStart = Date()
                 var boxes: [OCRTextBox]
-                switch await OCREngine.shared.recognize(cgImage, minConfidence: Float(SettingsManager.shared.minTextConfidence), timeout: isWarm ? 20 : 75) {
+                switch await OCREngine.shared.recognize(cgImage, minConfidence: Float(SettingsManager.shared.minTextConfidence), timeout: isReady ? 45 : 90) {
                 case .success(let recognized): boxes = recognized
                 case .failure(let error):
                     appLog("辨識未完成：\(error)")
-                    await present(generation, frame: frame, status: .warning(error == .busy ? "文字辨識模型仍在準備中，請稍後再試" : "文字辨識逾時，請再按一次快捷鍵重試"))
+                    await present(generation, frame: frame, status: .warning(error == .busy ? "上一次辨識還在進行中，請稍候" : "文字辨識逾時，請再按一次快捷鍵重試"))
                     return
                 }
                 appLog("辨識完成：\(boxes.count) 段文字，耗時 \(elapsed(ocrStart)) 秒")
